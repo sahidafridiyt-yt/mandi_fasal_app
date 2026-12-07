@@ -1,0 +1,95 @@
+name: Fetch Mandi Prices
+
+on:
+  schedule:
+    - cron: "30 2 * * *" # Daily ~8:00 AM IST
+  workflow_dispatch:
+
+jobs:
+  fetch-and-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests firebase-admin
+
+      - name: Fetch data.gov.in and sync to Firebase
+        env:
+          DATA_GOV_API_KEY: ${{ secrets.DATA_GOV_API_KEY }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          python - << 'EOF'
+          import json
+          import os
+          import datetime
+          import requests
+          import firebase_admin
+          from firebase_admin import credentials, firestore
+
+          api_key = os.environ.get("DATA_GOV_API_KEY", "").strip()
+          sa_raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT", "").strip()
+
+          if not api_key:
+              raise RuntimeError("DATA_GOV_API_KEY is missing")
+          if not sa_raw:
+              raise RuntimeError("FIREBASE_SERVICE_ACCOUNT is missing")
+
+          sa_info = json.loads(sa_raw)
+          if not firebase_admin._apps:
+              cred = credentials.Certificate(sa_info)
+              firebase_admin.initialize_app(cred)
+
+          db = firestore.client()
+
+          url = "https://api.data.gov.in/resource/9ef84268-d588-465a-a308-a864a43d0070"
+          params = {
+              "api-key": api_key,
+              "format": "json",
+              "limit": 100,
+          }
+
+          resp = requests.get(url, params=params, timeout=60)
+          resp.raise_for_status()
+          payload = resp.json()
+          records = payload.get("records", [])
+
+          batch = db.batch()
+          count = 0
+          now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+          for idx, row in enumerate(records):
+              doc_id = f"rec_{idx}_{str(row.get('arrival_date', '')).replace('/', '-')}"
+              doc_ref = db.collection("mandi_prices").document(doc_id)
+              batch.set(doc_ref, {
+                  "state": row.get("state", ""),
+                  "district": row.get("district", ""),
+                  "market": row.get("market", ""),
+                  "commodity": row.get("commodity", ""),
+                  "variety": row.get("variety", ""),
+                  "grade": row.get("grade", ""),
+                  "arrival_date": row.get("arrival_date", ""),
+                  "min_price": row.get("min_price", ""),
+                  "max_price": row.get("max_price", ""),
+                  "modal_price": row.get("modal_price", ""),
+                  "updated_at": now_iso,
+                  "region": "asia-south1",
+              }, merge=True)
+              count += 1
+              if count % 400 == 0:
+                  batch.commit()
+                  batch = db.batch()
+
+          if count % 400 != 0:
+              batch.commit()
+
+          print(f"Synced {count} records successfully.")
+          EOF
